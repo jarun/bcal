@@ -20,6 +20,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <float.h>
 #include <math.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -2566,8 +2567,68 @@ static int validate_div(maxuint_t dividend, maxuint_t divisor, maxuint_t quotien
 	return 0;
 }
 
+/* Get the value of arg with the fraction, if it is a plain number like 0.8 */
+static maxfloat_t getfraction(Data *arg, maxuint_t val)
+{
+	maxfloat_t num = arg->unit ? 0 : strtold(arg->p, NULL);
+
+	return (num == floorl(num)) ? (maxfloat_t)val : num;
+}
+
+/*
+ * Arithmetic operation with a fractional operand, e.g. 2tb * 0.8
+ * Returns:
+ *  0 - success
+ * -1 - failure
+ */
+static int eval_fraction(char op, maxfloat_t a, maxfloat_t b, Data *res)
+{
+	maxfloat_t c, whole;
+
+	switch (op) {
+	case '+':
+		c = a + b;
+		break;
+	case '-':
+		c = a - b;
+		break;
+	case '*':
+		c = a * b;
+		break;
+	default:
+		if (b == 0) {
+			log(ERROR, "division by 0\n");
+			return -1;
+		}
+
+		c = a / b;
+	}
+
+	if (c < 0) {
+		log(ERROR, "negative result\n");
+		return -1;
+	}
+
+	/* 2.1 has no exact binary form, do not lose a byte in 10gb * 2.1 */
+	whole = roundl(c);
+	if (fabsl(c - whole) > whole * LDBL_EPSILON * 64) {
+		if (!res->unit) {
+			snprintf(res->p, NUM_LEN, "%.*Lg", DECIMAL_DIG, c);
+			return 0;
+		}
+
+		whole = floorl(c);
+		if (op == '/')
+			log(WARNING, "result truncated\n");
+	}
+
+	bstrlcpy(res->p, getstr_u128((maxuint_t)whole, uint_buf), NUM_LEN);
+	return 0;
+}
+
 /* Evaluates Postfix Expression
  * Numeric result if out parameter holds 1
+ * Fractional numeric result, stored in lastres, if out parameter holds 2
  * Failure if out parameter holds -1
  */
 static maxuint_t eval(queue **front, queue **rear, int *out)
@@ -2576,6 +2637,7 @@ static maxuint_t eval(queue **front, queue **rear, int *out)
 	Data res, arg, raw_a, raw_b, raw_c;
 	*out = 0;
 	maxuint_t a, b, c;
+	maxfloat_t fa, fb;
 
 	/* Check if queue is empty */
 	if (*front == NULL)
@@ -2623,6 +2685,23 @@ static maxuint_t eval(queue **front, queue **rear, int *out)
 
 			c = 0;
 			raw_c.unit = 0;
+
+			fa = getfraction(&raw_a, a);
+			fb = getfraction(&raw_b, b);
+			if ((fa != (maxfloat_t)a || fb != (maxfloat_t)b) && strchr("+-*/", arg.p[0])) {
+				/* A fraction has no unit, only * and / can mix it with one */
+				if (arg.p[0] != '*' && (raw_b.unit || (raw_a.unit && arg.p[0] != '/'))) {
+					log(ERROR, "unit mismatch in %c\n", arg.p[0]);
+					goto error;
+				}
+
+				raw_c.unit = (raw_a.unit || raw_b.unit) ? 1 : 0;
+				if (eval_fraction(arg.p[0], fa, fb, &raw_c) == -1)
+					goto error;
+
+				push(&est, raw_c);
+				continue;
+			}
 
 			switch (arg.p[0]) {
 			case '>':
@@ -2762,8 +2841,10 @@ static maxuint_t eval(queue **front, queue **rear, int *out)
 	/* Convert string to integer */
 	char *pch = NULL;
 	maxuint_t val = strtouquad(res.p, &pch);
-	if (*pch) {
-		*out = -1;
+	if (*pch) { /* Only a plain number can have a fraction */
+		format_result(strtold(res.p, NULL), lastres.p, UINT_BUF_LEN);
+		lastres.unit = 0;
+		*out = 2;
 		return 0;
 	}
 	return val;
@@ -2846,6 +2927,11 @@ static int eval_bitwise_expr(char *expr, char *out, size_t out_len)
 	maxuint_t value = eval(&front, &rear, &eval_ret);
 	if (eval_ret == -1)
 		return -1;
+
+	if (eval_ret == 2) {
+		printf("%s\n", lastres.p);
+		return 0;
+	}
 
 	/* Print result based on minimal mode setting */
 	if (cfg.minimal) {
@@ -3219,6 +3305,11 @@ static int evaluate(char *exp, ulong sectorsz)
 	bytes = eval(&front, &rear, &ret);  /* Evaluate Expression */
 	if (ret == -1)
 		return -1;
+
+	if (ret == 2) {
+		printf("%s\n", lastres.p);
+		return 0;
+	}
 
 	if (ret == 1) {
 		ptr = getstr_u128(bytes, uint_buf);
